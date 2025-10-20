@@ -1,0 +1,216 @@
+## NOTE: I am still working on this code and need to test it a few times on different data sets and make any additional changes. The main concept is been applied however I am still
+## working on changes to make this fit our data and model, so far what I have is follows:
+# Configurations- base values for k, value for a draw, base rating followed by max and min value the ELO rating can be, and a margin of victory multiplier, so big wins and close games are not seen as the same
+# Probability - Formula for Expected score, calculates prob that team A beats team B based on rating, calculates outcomes and MOV, calulates final K value and returns new ratings
+#Metrics- Calculates Brier score and what percentage are correct (i.e we got 5/10 predictions right etc)
+
+from dataclasses import dataclass, field
+from typing import Dict, Optional, Iterable, List, Tuple
+from collections import defaultdict
+from datetime import datetime
+import math
+from typing import Union
+
+# Config #
+
+@dataclass
+class EloConfig:
+    
+    base_rating: float = 1500 #Gives a base rating of 1500 to any new players or players without a rating yet (TBC)
+    k: float = 20 #Base K rating, again we can change this
+    draw_value: float = 0.5 #For sports with draws. Change to None if no draws 
+        
+    rating_floor: float = 100 #Lowest rating
+    rating_cap: float = 3000 #Max rating (taken from Chess ELO system)
+
+    
+    #Margin-of-victory (MOV) scaling: choose whether we want 'none', 'linear', 'sqrt', e.t.c
+    #We were "advised" to avoid using log-based scoring metrics
+    #In a standard ELO system (say football for ease), a 1-0 victory causes the same rating change as a 6-0 victory, so here by including a MOV it can cause a bigger ELO rating increase
+    #'none' causes the score to be ignored, a 1-0 win has same affect on score as 6-0
+    #'linear' increases linearly with margin- good for sports with low scores/tighter games
+    #'sqrt' causes multiplier to grow with sqrt of margin, more better across most sports
+    mov_mode: str = "sqrt"
+    mov_cap: float = 4  #Multiplier cap for linear/sqrt modes, could also have it as 3 as a good option
+
+    
+    performance_decay: Optional[float] = None #If we want to create a rating decline that only depends on recent games 
+    #(so games ages ago don't still have big weight on score as players do tend to get better or decline as time goes on)
+    #If we want this to be say every 3 years or every 5 years set to 1095 or 1825 respectively. 
+    #None means it will not be considered, so topics like aging, getting better/worse over time wont be considered. Mainly aimed at getting worse
+    
+
+    #Tournament multipliers by tier/type, can change as neccessary
+    tournament_weights: Dict[str, float] = field(default_factory=lambda: {
+        "friendly": 0.75, #Optional, could include pre-season games or sport dependent too if we want these lower games included
+        "league": 1, #Regular games
+        "cup": 1.1,
+        "major_game": 1.25, #Could be semi finals or late stage of cup games? Optional how we want to run this
+        "final": 1.4, #Finals etc, whether its Grand Slam, UCL or whatever
+    })
+
+# Core Probability/Multipliers #
+
+def expected_score(r_a: float, r_b: float) -> float:
+    """Probability A beats B."""
+    diff = r_a - r_b #Calculating the rating difference between the two "teams": difference = (rating of A) - (rating of B). Formula 1 in Latex
+    return 1.0 / (1.0 + 10 ** (-diff / 400.0)) #This formula is supplied in LATEX appendix I will supply, called Formula 2. Classic one for ELO systems
+
+def mov_multiplier(mode: str, mov: float, cap: float) -> float: #Chooses a MOV multiplier
+    mov = max(0.0, mov) #Negative margins treated as 0
+    if mode == "none":   return 1.0 #If no MOV scaling then multiplier is 1
+    if mode == "linear": return min(cap, 1.0 + mov) #Linear increase with margin, is capped as above
+    if mode == "sqrt":   return min(cap, 1.0 + math.sqrt(mov)) #Sqrt increase, again capped as above
+    return min(cap, 1.0 + math.sqrt(mov)) #If unknown is selected it will go to sqrt by default
+
+def tournament_weight(tier: Optional[str], ttype: Optional[str],
+                      importance: Optional[float], cfg: EloConfig) -> float: #Computes a scalar to  multiply by K based on event data
+    if importance is not None:
+        try:
+            x = float(importance)
+            if x > 0: return x
+        except Exception: #If a numeric "importance" is given and numerical, this will return it directly
+            pass
+    for key in (tier, ttype):
+        if key and key.lower() in cfg.tournament_weights:
+            return cfg.tournament_weights[key.lower()] #Otherwise it will look up "tier"/"tournament type" in the configurations above
+    return 1.0 #If no matches it will return 1
+
+def recency_multiplier(event_date: Optional[datetime],
+                       now: Optional[datetime],
+                       halflife_days: Optional[float]) -> float:
+    if not (event_date and now and halflife_days and halflife_days > 0):
+        return 1.0 #If any data is missing or decay is invalid then it'll give no decay
+    days = (now - event_date).days #Age of the event in whole days
+    return 0.5 ** (days / halflife_days) ##Once it has reached the number of days as set above (3/5 years etc), the multiplier halves. Can change this is needed
+
+# Model #
+
+class EloModel:
+    def __init__(self, cfg: EloConfig):
+        self.cfg = cfg
+        self.ratings: Dict[str, float] = defaultdict(lambda: cfg.base_rating) #Self.ratings maps entity IDs to ratings, unseen/unknown IDs default to base rating defined in config section
+
+    def get(self, entity: str) -> float:
+        return float(self.ratings[entity]) #Returns the current rating for an ID, auto-creating with default if missing
+
+
+    def set(self, entity: str, rating: float) -> None:
+        self.ratings[entity] = float(
+            max(self.cfg.rating_floor, min(self.cfg.rating_cap, rating)) #Writes a rating, this is contained between min and max possible ratings defined
+        )
+
+    def predict(self, a_id: str, b_id: str) -> float:
+        return expected_score(self.get(a_id), self.get(b_id)) #Probability A beats B
+
+    def update_from_row(self, row: dict, now: Optional[datetime] = None) -> Tuple[float, float]: #Consumes a single match row to update both ratings
+        home, away = str(row["home_id"]), str(row["away_id"]) #Ensures IDs are strings
+        hs = float(row.get("home_score", 0) or 0)
+        as_ = float(row.get("away_score", 0) or 0) #Extracts scores as floats, defaults to 0 if score is missing (hs is home score, as is away score)
+
+        #Calculates outcomes and MOV
+        if hs > as_:
+            s_home, mov = 1.0, hs - as_
+        elif hs < as_:
+            s_home, mov = 0.0, as_ - hs
+        else:
+            s_home, mov = (self.cfg.draw_value if self.cfg.draw_value is not None else 0.5), 0.0
+        #Set the score used by ELO, i.e s_home in {0,0.5,1} and calculate MOV as non negative number
+        #In event of draw, MOV = 0 and uses 0.5 as defined in Configuration
+
+
+        r_home, r_away = self.get(home), self.get(away)
+        p_home = expected_score(r_home, r_away) #Current ratings and pre-update win probability.
+
+        k = self.cfg.k * tournament_weight(row.get("tier"), row.get("tournament_type"),
+                                           row.get("importance"), self.cfg) #Final K after multiplying by tournament/importance factor.
+        mm = mov_multiplier(self.cfg.mov_mode, mov, self.cfg.mov_cap) #MOV multiplier for the match 
+
+        event_dt = None
+        try:
+            if row.get("date"): event_dt = datetime.fromisoformat(row["date"])
+        except Exception:
+            pass
+        rec = recency_multiplier(event_dt, now, self.cfg.recency_halflife_days) #Recency multiplier, is set to 1 if disabled/date missing
+
+        delta = k * mm * rec * (s_home - p_home) #Core ELO amount: K value * MOV * recency multiplier * (actual score - predicted score)
+        self.set(home, r_home + delta)
+        self.set(away, r_away - delta)
+        return self.get(home), self.get(away) #Return new ratings
+
+    
+# Utilities #
+
+
+UNIFIED_HEADERS = [
+    "date","sport","event_id","tier","tournament_type","importance",
+    "home_id","away_id","home_score","away_score"
+] #Kind of scheme we would be looking across datasets. Some we will get from data and some are defined here
+
+def normalize_row(row: dict) -> dict:
+    out = {h: row.get(h, "") for h in UNIFIED_HEADERS}
+    if out["home_id"] != "": out["home_id"] = str(out["home_id"])
+    if out["away_id"] != "": out["away_id"] = str(out["away_id"])
+    return out #Ensures each field exists and IDs are strings
+
+def convert_dataset(rows: Iterable[dict], mapping: Dict[str, str]) -> List[dict]:
+    out = []
+    for r in rows:
+        u = {h: r.get(mapping.get(h, ""), "") for h in UNIFIED_HEADERS}
+        out.append(normalize_row(u))
+    return out #Converts arbitrary source columns into the unified scheme using basic name mapping.
+
+
+# Metrics #
+
+
+def brier_score(probs: List[float], outcomes: List[float]) -> float:
+    n = len(probs)
+    if n == 0: return float("nan")
+    return sum((p - y) ** 2 for p, y in zip(probs, outcomes)) / n 
+#Calculates the mean squared error between predicted probability and actual outcome (lower is better in our case)
+
+def accuracy(probs: List[float], outcomes: List[float], threshold: float = 0.5) -> float:
+    n = len(probs)
+    if n == 0: return float("nan")
+    preds = [1.0 if p >= threshold else 0.0 for p in probs]
+    return sum(1.0 if y == ph else 0.0 for y, ph in zip(outcomes, preds)) / n
+#Converts probabilities to hard predictions and computes the fraction that ere correct
+
+
+# Batch Runner #
+
+
+def run_elo_on_rows(rows: Iterable[dict], cfg: Optional[EloConfig] = None) -> Dict[str, Dict]:
+    cfg = cfg or EloConfig()
+    model = EloModel(cfg) #Create config (defaults if none passed), instantiate the model.
+
+    def sort_key(r):
+        try:
+            return datetime.fromisoformat(r.get("date","")), r.get("event_id","")
+        except Exception:
+            return datetime.min, r.get("event_id","") #Should help us sort, by date then event_id. Falls back if date is bad/missing
+
+    rows_sorted = sorted((normalize_row(r) for r in rows), key=sort_key) #Normalises the rows and sorts chronologically
+    now = max((datetime.fromisoformat(r["date"]) for r in rows_sorted if r.get("date")), default=None) #Sets most recent match date as now, helps us when trying to calculate decay in performances
+
+    probs, outcomes = [], []
+    for r in rows_sorted:
+        p_home = model.predict(r["home_id"], r["away_id"])
+        probs.append(p_home) #Pre update prediction for each row
+
+        hs = float(r.get("home_score", 0) or 0)
+        as_ = float(r.get("away_score", 0) or 0)
+        if hs > as_: y = 1.0
+        elif hs < as_: y = 0.0
+        else: y = 0.5 if cfg.draw_value is not None else 0.0
+        outcomes.append(y) #Actual outcome encoded for metrics
+
+        model.update_from_row(r, now=now) #Apply the Elo update for that match
+
+    metrics = {
+        "brier": brier_score(probs, outcomes),
+        "accuracy@0.5": accuracy(probs, [1.0 if y==1.0 else 0.0 for y in outcomes], 0.5),
+    }
+    return {"ratings": dict(model.ratings), "metrics": metrics} #Compute evaluation metrics and return both final ratings and metrics
+
